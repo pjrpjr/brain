@@ -95,6 +95,10 @@ class PlainTextTest(Scratch):
             "keep this text",
         )
         self.assertEqual(
+            reads.plain('<a class="x\u00a0quotelink">keep nbsp class</a>'),
+            "keep nbsp class",
+        )
+        self.assertEqual(
             reads.plain('<a class="quotelink"><a href="#x">inner</a>leaked tail</a>after'),
             "after",
         )
@@ -338,3 +342,7 @@ class SparksTest(Scratch):
 
     def test_negative_per_board_draws_no_sparks(self):
         self.assertEqual(reads.sparks("lit", 5, seed="s", per_board=-1)["sparks"], [])
+        self.chan.route("GET", "/sci/catalog.json", {"error": "down"}, status=503)
+        mixed = reads.sparks("sci,lit", 5, seed="s", per_board=-1)
+        self.assertEqual(mixed["sparks"], [])
+        self.assertTrue(mixed["unavailable"][0].startswith("/sci/"))

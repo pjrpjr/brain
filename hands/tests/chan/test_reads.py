@@ -346,3 +346,19 @@ class SparksTest(Scratch):
         mixed = reads.sparks("sci,lit", 5, seed="s", per_board=-1)
         self.assertEqual(mixed["sparks"], [])
         self.assertTrue(mixed["unavailable"][0].startswith("/sci/"))
+
+    def test_invalid_top_level_catalog_is_rejected_and_not_cached(self):
+        self.chan.route("GET", "/sci/catalog.json", {"error": "down"}, status=503)
+        self.chan.route("GET", "/lit/catalog.json", {})
+        with self.assertRaises(hand.HandError):
+            reads.sparks("sci,lit", 5, seed="s")
+        # Invalid body must not poison the 10-minute cache: a subsequent valid catalog succeeds immediately.
+        self.catalog("lit", op(201, com="recovered premise about ancient radio telescopes", replies=4))
+        got = reads.sparks("sci,lit", 5, seed="s")
+        self.assertEqual([s["no"] for s in got["sparks"]], [201])
+        self.assertTrue(got["unavailable"][0].startswith("/sci/"))
+        # A valid empty catalog list [] remains readable even when another board fails.
+        self.chan.route("GET", "/tv/catalog.json", [])
+        empty = reads.sparks("sci,tv", 5, seed="s")
+        self.assertEqual(empty["sparks"], [])
+        self.assertTrue(empty["unavailable"][0].startswith("/sci/"))

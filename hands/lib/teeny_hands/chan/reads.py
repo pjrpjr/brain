@@ -153,10 +153,18 @@ def boards() -> Json:
 
 def raw_catalog(board: str, api: RestApi | None = None) -> list[Mapping[str, Any]]:
     """A board's threads as the catalog lists them, every page."""
-    got = CACHE.cached("catalog", (board,), lambda: _get(api, f"/{board}/catalog.json"))
+    def _fetch() -> list[Any]:
+        data = _get(api, f"/{board}/catalog.json")
+        if not isinstance(data, list):
+            raise hand.HandError(f"/{board}/catalog.json returned {type(data).__name__}, expected list")
+        return data
+
+    got = CACHE.cached("catalog", (board,), _fetch)
+    if not isinstance(got, list):
+        raise hand.HandError(f"/{board}/catalog.json returned {type(got).__name__}, expected list")
     threads: list[Mapping[str, Any]] = []
     seen: set[int] = set()
-    for page in got if isinstance(got, list) else []:
+    for page in got:
         page_threads = page.get("threads") if isinstance(page, Mapping) else None
         for thread in page_threads if isinstance(page_threads, list) else []:
             no = thread.get("no") if isinstance(thread, Mapping) else None

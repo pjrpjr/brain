@@ -728,6 +728,123 @@ class Restarts(EvolveCase):
         self.assertTrue(json.loads((old / "result.json").read_text())["interrupted"])
 
 
+class UnresumableGenerations(unittest.TestCase):
+    """evolve.resumable: a generation.json I cannot read as a generation to
+    resume (torn by a partial write, nested too deeply, not an object, or
+    naming learnings but no base) is marked interrupted, not a crash out of
+    the run: the same defect class as #1103's read_jsonl, in the resume gate
+    none of those touched."""
+
+    def setUp(self):
+        self.saved = {k: os.environ.get(k) for k in ("TEENY_ROOT", "TEENY_STATE", "TEENY_SECRETS", "EVOLVE_NOW")}
+        self.tmps: list[tempfile.TemporaryDirectory] = []
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for tmp in self.tmps:
+            tmp.cleanup()
+
+    def _root_with(self, content: bytes) -> Path:
+        """A fresh data root holding one unfinished generation whose meta is
+        CONTENT: a fresh root per case, so one case's leftovers cannot
+        pollute the next."""
+        tmp = tempfile.TemporaryDirectory()
+        self.tmps.append(tmp)
+        root = Path(tmp.name)
+        (root / "state").mkdir()
+        (root / "secrets").mkdir()
+        os.environ.update(TEENY_ROOT=str(root), TEENY_STATE=str(root / "state"),
+                          TEENY_SECRETS=str(root / "secrets"), EVOLVE_NOW=str(T0))
+        gen = evolve.gen_dir(8)
+        gen.mkdir(parents=True)
+        (gen / "generation.json").write_bytes(content)
+        return gen
+
+    def test_a_generation_whose_meta_i_cannot_read_is_marked_interrupted_not_a_crash(self):
+        cases = {
+            "torn": b'{"gen": 8, "learnings": [',
+            "nested": ('{"learnings": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}").encode(),
+            "not-an-object": b'[1, 2, 3]',
+            "no-base": json.dumps({"gen": 8, "started_at": evolve.iso(T0), "learnings": []}).encode(),
+        }
+        for name, content in cases.items():
+            with self.subTest(case=name):
+                gen = self._root_with(content)
+                self.assertIsNone(evolve.resumable())
+                self.assertTrue(json.loads((gen / "result.json").read_text())["interrupted"])
+
+    def test_a_readable_generation_still_resumes(self):
+        gen = self._root_with(json.dumps({"gen": 8, "started_at": evolve.iso(T0), "base": "abc",
+                                          "learnings": []}).encode())
+        self.assertEqual(evolve.resumable(), 8)
+        self.assertFalse((gen / "result.json").exists())
+
+    def test_a_generation_with_non_mapping_learnings_is_marked_interrupted_not_a_crash(self):
+        # {"base": "abc", "learnings": [123]} reads as resumable (a list is a
+        # list), but run() then does learning["id"] on each pick: 123 is not
+        # subscriptable, so the run crashes instead of marking it interrupted.
+        gen = self._root_with(json.dumps({"gen": 8, "started_at": evolve.iso(T0), "base": "abc",
+                                          "learnings": [123]}).encode())
+        self.assertIsNone(evolve.resumable())
+        self.assertTrue(json.loads((gen / "result.json").read_text())["interrupted"])
+
+    def test_a_generation_with_a_learning_missing_its_id_is_marked_interrupted_not_a_crash(self):
+        # A mapping learning still crashes the resumed run when it lacks the
+        # fields the resume path reads: {"id"} is indexed for every pick
+        # (learning_text also reads "section" and "text"), so [{}] dies with
+        # KeyError and [{"id": "l1"}] dies one step later. Both must read as
+        # interrupted, not resumable.
+        cases = {
+            "no-id": [{}],
+            "id-only": [{"id": "l1"}],
+        }
+        for name, learnings in cases.items():
+            with self.subTest(case=name):
+                gen = self._root_with(json.dumps({"gen": 8, "started_at": evolve.iso(T0), "base": "abc",
+                                                  "learnings": learnings}).encode())
+                self.assertIsNone(evolve.resumable())
+                self.assertTrue(json.loads((gen / "result.json").read_text())["interrupted"])
+
+    def test_a_generation_with_a_valid_learning_still_resumes(self):
+        # A nonempty learning in the shape Learning.ref() writes (id, hash,
+        # section, text) still counts as resumable.
+        gen = self._root_with(json.dumps({"gen": 8, "started_at": evolve.iso(T0), "base": "abc",
+                                          "learnings": [{"id": "l1", "hash": "h", "section": "s",
+                                                         "text": "t"}]}).encode())
+        self.assertEqual(evolve.resumable(), 8)
+        self.assertFalse((gen / "result.json").exists())
+
+    def test_a_generation_with_an_empty_base_is_marked_interrupted_not_resumed(self):
+        # A base that is a string but empty still counts as resumable in
+        # the gate (isinstance str), but run() resumes from meta["base"]
+        # as the commit to propose and evaluate from: an empty string is
+        # no commit, so it reads as interrupted, not resumable.
+        gen = self._root_with(json.dumps({"gen": 8, "started_at": evolve.iso(T0), "base": "",
+                                          "learnings": []}).encode())
+        self.assertIsNone(evolve.resumable())
+        self.assertTrue(json.loads((gen / "result.json").read_text())["interrupted"])
+
+    def test_the_daily_counter_survives_the_nested_generation_it_cannot_read(self):
+        # resumable() marks the nested generation interrupted, but the run
+        # then reaches preconditions -> generations_today(), which scans the
+        # same file again (and every later run scans it too): the counter
+        # must skip it, not raise RecursionError.
+        gen = self._root_with(('{"learnings": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}").encode())
+        self.assertIsNone(evolve.resumable())
+        self.assertTrue(json.loads((gen / "result.json").read_text())["interrupted"])
+        self.assertEqual(evolve.generations_today(), 0)
+        # ...and a valid generation today is still counted beside it.
+        gen9 = evolve.gen_dir(9)
+        gen9.mkdir(parents=True)
+        (gen9 / "generation.json").write_text(json.dumps({"gen": 9, "started_at": evolve.iso(T0),
+                                                          "base": "abc", "learnings": []}))
+        self.assertEqual(evolve.generations_today(), 1)
+
+
 class NearDuplicates(EvolveCase):
     def test_changed_lines_ignore_context_order_and_whitespace(self):
         a = "--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@\n ctx\n+new  line\n-old line\n"
@@ -1245,6 +1362,88 @@ class RunJsonThatDoesNotParse(unittest.TestCase):
             {"ok": True},
         )
 
+
+
+class GitOutputThatIsNotUtf8(unittest.TestCase):
+    """evolve.git: a candidate tree holding a file whose name or text is
+    not UTF-8 (a lab core writing raw bytes) makes git's -z name lists and
+    its diff print those bytes; reading them is an EvolveError the run
+    already knows how to park, not a UnicodeDecodeError crashing it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self.tmp.name)
+        git("init", "-q", str(self.tree))
+        (self.tree / "a.txt").write_text("hi\n", encoding="utf-8")
+        evolve.git(evolve.in_tree(self.tree), "add", "-A")
+        evolve.git(evolve.in_tree(self.tree), "commit", "-q", "--no-verify", "-m", "base")
+        self.base = evolve.git(evolve.in_tree(self.tree), "rev-parse", "HEAD").strip()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_file_name_that_is_not_utf8_is_an_evolve_error(self):
+        fd = os.open(os.fsencode(self.tree) + b"/bad-\xff.txt", os.O_CREAT | os.O_WRONLY)
+        os.write(fd, b"x\n")
+        os.close(fd)
+        with self.assertRaises(evolve.EvolveError):
+            evolve.numstat(self.tree, self.base)
+        with self.assertRaises(evolve.EvolveError):
+            evolve.name_status(self.tree, self.base)
+
+    def test_file_text_that_is_not_utf8_is_an_evolve_error(self):
+        (self.tree / "latin.txt").write_bytes(b"caf\xe9\n")
+        with self.assertRaises(evolve.EvolveError):
+            evolve.staged_patch(self.tree, self.base)
+
+    def test_a_plain_utf8_change_still_reads(self):
+        (self.tree / "café.txt").write_text("café\n", encoding="utf-8")
+        self.assertEqual(evolve.numstat(self.tree, self.base), [(1, 0, "café.txt")])
+        self.assertIn("café", evolve.staged_patch(self.tree, self.base))
+
+
+class AgentTurnsThatAreNotUtf8(unittest.TestCase):
+    """The agent turns (AskProposer._turn, EvolverProposer._propose,
+    AskReviewer.probe/review) read bin/ask with text=True and no encoding
+    named: an answer carrying bytes that are not UTF-8 raised
+    UnicodeDecodeError out of the generation, where a timeout or a turn
+    that cannot start is the deferred failure each caller already handles
+    (ProposerTurnFailed / EvolveError / ReviewTurnFailed)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        ask = Path(self.tmp.name) / "bin" / "ask"
+        ask.parent.mkdir(parents=True)
+        ask.write_text("#!/usr/bin/env python3\nimport sys; sys.stdin.read(); "
+                       "sys.stdout.buffer.write(b'\\xff{\"ok\": true}')\n")
+        ask.chmod(0o755)
+        patcher = unittest.mock.patch.object(evolve, "CODE", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_proposer_turn_that_is_not_utf8_never_answered(self):
+        with self.assertRaises(evolve.ProposerTurnFailed):
+            evolve.AskProposer("act", "act")._turn({"gen": 1, "cand": 1}, "hi")
+
+    def test_a_reviewer_probe_and_turn_that_are_not_utf8_never_answered(self):
+        with self.assertRaises(evolve.ReviewTurnFailed):
+            evolve.AskReviewer("judge", None).probe()
+        with unittest.mock.patch.object(evolve, "render_review", return_value="hi"):
+            with self.assertRaises(evolve.ReviewTurnFailed):
+                evolve.AskReviewer("judge", None).review({"gen": 1, "cand": 1, "round": 1})
+
+    def test_an_evolver_turn_that_is_not_utf8_is_no_proposal(self):
+        cfg = {"EVOLVE_LAB_PORT": 0, "EVOLVE_LAB_BOOT_SECS": 1, "EVOLVE_EVOLVER_AGENT": "evolver"}
+        lab = unittest.mock.Mock()
+        lab.env.return_value = {}
+        with unittest.mock.patch.object(evolve.lab_lib, "port", return_value=0), \
+                unittest.mock.patch.object(evolve.lab_lib, "start", return_value=lab), \
+                unittest.mock.patch.object(evolve.lab_lib, "stop") as stop:
+            with self.assertRaises(evolve.EvolveError):
+                evolve.EvolverProposer(cfg)._propose(
+                    {"cand": 1, "gen": 1}, Path(self.tmp.name), Path(self.tmp.name), 0, message="hi")
+        stop.assert_called_once_with(lab)
 
 
 class JsonlLinesThatDoNotParse(unittest.TestCase):
@@ -2700,6 +2899,7 @@ class ProposerPromptFitsTheScreenTest(unittest.TestCase):
 
 
 
+
 class MixedGenerationSort(unittest.TestCase):
     """Entries sort by (generation, candidate) in summary, history,
     tried_before, open_prs, waiting and status. The archive's writer stores
@@ -2762,6 +2962,146 @@ class MixedGenerationSort(unittest.TestCase):
             out = evolve.status()
         self.assertEqual([e["id"] for e in out["candidates"]], ["aa-1", "g2c1", "g2c2"])
         self.assertEqual([e["id"] for e in out["deferred"]], ["g2c1", "g2c2"])
+
+
+class EvalStateWrongShape(unittest.TestCase):
+    """evolve eval/state reads: a report, doctor file or task list whose JSON
+    parses but has the wrong shape is its fallback (no notes, no run, no
+    tasks, doctor not red), not a crash — the same defect class as the
+    too-deeply-nested reads, at the shape the run reads back."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self._old = {k: os.environ.get(k) for k in
+                     ("TEENY_ROOT", "TEENY_STATE", "TEENY_SECRETS", "EVOLVE_DOCTOR")}
+        os.environ["TEENY_ROOT"] = str(self.root)
+        os.environ["TEENY_STATE"] = str(self.state)
+        os.environ["TEENY_SECRETS"] = str(self.root / "secrets")
+        os.environ["EVOLVE_DOCTOR"] = "/bin/true"
+
+    def tearDown(self):
+        for key, value in self._old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.tmp.cleanup()
+
+    def _write(self, rel, text):
+        path = evolve.evolve_dir() / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_judge_notes_from_a_report_that_is_a_list_are_no_notes(self):
+        self._write("gen-1/eval/cand-1/report.json", "[]")
+        self.assertEqual(
+            evolve._judge_notes({"report": "gen-1/eval/cand-1/report.json"}, set()), [])
+
+    def test_judge_notes_from_a_report_that_is_a_string_are_no_notes(self):
+        self._write("gen-1/eval/cand-1/report.json", '"x"')
+        self.assertEqual(
+            evolve._judge_notes({"report": "gen-1/eval/cand-1/report.json"}, set()), [])
+
+    def test_judge_notes_that_parse_still_read(self):
+        self._write("gen-1/eval/cand-1/report.json", json.dumps(
+            {"pairs": [{"task": "t1", "winner": "base", "notes": ["n1", "n2", "n3"]}]}))
+        self.assertEqual(
+            evolve._judge_notes({"report": "gen-1/eval/cand-1/report.json"}, set()),
+            [{"task": "t1", "notes": ["n1", "n2"]}])
+
+    def test_a_send_back_with_a_report_that_is_a_list_still_sends_back(self):
+        self._write("1/cand-1.rounds.json", json.dumps(
+            {"learning": {"hash": "h"}, "rounds": [{"outcome": "approved"}]}))
+        self._write("1/eval/cand-1/report.json", "[]")
+        cfg = evolve.Config({"EVOLVE_REVISE_ROUNDS": 3})
+        cand = {"gen": 1, "cand": 1, "learning": {"hash": "h"},
+                "report": "1/eval/cand-1/report.json"}
+        self.assertTrue(evolve.send_back(cfg, cand, set()))
+
+    def test_a_send_back_with_a_report_that_is_a_string_still_sends_back(self):
+        self._write("1/cand-1.rounds.json", json.dumps(
+            {"learning": {"hash": "h"}, "rounds": [{"outcome": "approved"}]}))
+        self._write("1/eval/cand-1/report.json", '"x"')
+        cfg = evolve.Config({"EVOLVE_REVISE_ROUNDS": 3})
+        cand = {"gen": 1, "cand": 1, "learning": {"hash": "h"},
+                "report": "1/eval/cand-1/report.json"}
+        self.assertTrue(evolve.send_back(cfg, cand, set()))
+
+    def test_a_doctor_report_with_null_checks_is_not_a_crash(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "doctor.json").write_text(
+            json.dumps({"ok": False, "checks": None}), encoding="utf-8")
+        self.assertEqual(evolve.doctor_red(), "it failed")
+
+    def test_a_doctor_report_with_failed_checks_still_names_them(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "doctor.json").write_text(
+            json.dumps({"ok": False, "checks": [{"check": "disk", "status": "fail"}]}),
+            encoding="utf-8")
+        self.assertEqual(evolve.doctor_red(), "disk")
+
+    def test_a_task_list_that_is_an_object_is_no_tasks(self):
+        base = evolve.Baseline("abc", 1, "k", root=self.root / "baseline")
+        base.folder.mkdir(parents=True, exist_ok=True)
+        (base.folder / "tasks.json").write_text('{"t1": 1}', encoding="utf-8")
+        self.assertEqual(base.tasks(), set())
+        self.assertEqual(base.missing(["t1"]), ["t1"])
+
+    def test_a_task_list_that_is_a_string_is_no_tasks(self):
+        base = evolve.Baseline("abc", 1, "k", root=self.root / "baseline")
+        base.folder.mkdir(parents=True, exist_ok=True)
+        (base.folder / "tasks.json").write_text('"t1"', encoding="utf-8")
+        self.assertEqual(base.tasks(), set())
+        self.assertEqual(base.missing(["t1"]), ["t1"])
+
+    def test_a_task_list_that_is_a_list_still_reads(self):
+        base = evolve.Baseline("abc", 1, "k", root=self.root / "baseline")
+        base.folder.mkdir(parents=True, exist_ok=True)
+        (base.folder / "tasks.json").write_text('["t1", "t2"]', encoding="utf-8")
+        self.assertEqual(base.tasks(), {"t1", "t2"})
+        self.assertEqual(base.missing(["t1", "t3"]), ["t3"])
+
+    def test_judge_notes_from_a_deeply_nested_report_are_no_notes(self):
+        # A report nested too deeply raises RecursionError out of
+        # json.loads, not the ValueError the read already turns into no
+        # notes. The report is a valid one with a deeply nested extra key,
+        # so a parse that succeeded would still return its notes — only
+        # the catch makes this no notes, on every version.
+        deep = "[" * 20000 + "]" * 20000
+        self._write("gen-1/eval/cand-1/report.json",
+                    '{"pairs": [{"task": "t1", "winner": "base", "notes": ["n1"]}], "deep": ' + deep + "}")
+        self.assertEqual(
+            evolve._judge_notes({"report": "gen-1/eval/cand-1/report.json"}, set()), [])
+
+    def test_a_doctor_report_nested_too_deeply_is_not_a_crash(self):
+        # Same shape at the doctor read: a red report with a deeply nested
+        # extra key reads as no report (None), not a traceback. A parse
+        # that succeeded would name the failed check instead.
+        self.state.mkdir(parents=True, exist_ok=True)
+        deep = "[" * 20000 + "]" * 20000
+        (self.state / "doctor.json").write_text(
+            '{"ok": false, "checks": [{"check": "disk", "status": "fail"}], "deep": ' + deep + "}",
+            encoding="utf-8")
+        self.assertIsNone(evolve.doctor_red())
+
+    def test_a_task_list_nested_too_deeply_is_no_tasks(self):
+        base = evolve.Baseline("abc", 1, "k", root=self.root / "baseline")
+        base.folder.mkdir(parents=True, exist_ok=True)
+        (base.folder / "tasks.json").write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+        self.assertEqual(base.tasks(), set())
+        self.assertEqual(base.missing(["t1"]), ["t1"])
+
+    def test_a_send_back_with_a_deeply_nested_report_still_sends_back(self):
+        self._write("1/cand-1.rounds.json", json.dumps(
+            {"learning": {"hash": "h"}, "rounds": [{"outcome": "approved"}]}))
+        self._write("1/eval/cand-1/report.json", "[" * 20000 + "]" * 20000)
+        cfg = evolve.Config({"EVOLVE_REVISE_ROUNDS": 3})
+        cand = {"gen": 1, "cand": 1, "learning": {"hash": "h"},
+                "report": "1/eval/cand-1/report.json"}
+        self.assertTrue(evolve.send_back(cfg, cand, set()))
 
 
 if __name__ == "__main__":

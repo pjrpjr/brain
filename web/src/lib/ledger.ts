@@ -129,32 +129,58 @@ function isNonNegativeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
+function isTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value))
+}
+
+/** Token and call counts are whole numbers; a fractional count is a malformed payload, not a figure to show. */
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
 function isValidTokens(value: unknown): value is Tokens {
   if (!isRecord(value)) return false
   return (
-    isNonNegativeNumber(value.input) &&
-    isNonNegativeNumber(value.output) &&
-    isNonNegativeNumber(value.reasoning) &&
-    isNonNegativeNumber(value.cached) &&
-    isNonNegativeNumber(value.total)
+    isCount(value.input) &&
+    isCount(value.output) &&
+    isCount(value.reasoning) &&
+    isCount(value.cached) &&
+    isCount(value.total) &&
+    // Reasoning is part of output and cached is part of input (see Tokens):
+    // a part larger than its whole cannot be shown as a real count. Nor can
+    // a total that is not input plus output: the counter would show a figure
+    // its own breakdown does not add up to.
+    value.reasoning <= value.output &&
+    value.cached <= value.input &&
+    value.total === value.input + value.output
   )
 }
 
-function isValidLaneTotals(value: unknown): value is LaneTotals {
+function isValidLaneTotals(value: unknown, generatedAt?: string): value is LaneTotals {
   if (!isRecord(value)) return false
-  return (
-    isNonNegativeNumber(value.calls) &&
-    isValidTokens(value.tokens) &&
-    (value.first === undefined || typeof value.first === 'string') &&
-    (value.last === undefined || typeof value.last === 'string')
-  )
+  if (
+    !isCount(value.calls) ||
+    !isValidTokens(value.tokens) ||
+    !(value.first === undefined || isTimestamp(value.first)) ||
+    !(value.last === undefined || isTimestamp(value.last))
+  ) {
+    return false
+  }
+  // first/last name the oldest/newest call counted: no calls counted means
+  // no tokens spent and no call to date, and the oldest cannot sit after
+  // the newest. Either shape is a malformed payload, not a figure to show.
+  if (value.calls === 0) return value.tokens.total === 0 && value.first === undefined && value.last === undefined
+  if (value.first !== undefined && value.last !== undefined && Date.parse(value.first) > Date.parse(value.last)) return false
+  // A call counted in this payload cannot be dated after the payload
+  // itself was generated.
+  return generatedAt === undefined || [value.first, value.last].every((at) => at === undefined || Date.parse(at) <= Date.parse(generatedAt))
 }
 
 function isValidInference(value: unknown): value is Inference {
   if (!isRecord(value)) return false
   return (
     typeof value.id === 'string' &&
-    typeof value.at === 'string' &&
+    isTimestamp(value.at) &&
     (value.lane === 'mascot' || value.lane === 'brain') &&
     typeof value.source === 'string' &&
     typeof value.model === 'string' &&
@@ -170,10 +196,10 @@ function isValidInference(value: unknown): value is Inference {
   )
 }
 
-export function isValidTotals(value: unknown): value is Totals {
+export function isValidTotals(value: unknown, generatedAt?: string): value is Totals {
   if (!isRecord(value) || !isRecord(value.lanes)) return false
-  if (value.sources !== undefined && (!isRecord(value.sources) || !Object.values(value.sources).every(isValidLaneTotals))) return false
-  return LANES.every((lane) => Object.hasOwn(value.lanes as Record<string, unknown>, lane) && isValidLaneTotals((value.lanes as Record<string, unknown>)[lane]))
+  if (value.sources !== undefined && (!isRecord(value.sources) || !Object.values(value.sources).every((lane) => isValidLaneTotals(lane, generatedAt)))) return false
+  return LANES.every((lane) => Object.hasOwn(value.lanes as Record<string, unknown>, lane) && isValidLaneTotals((value.lanes as Record<string, unknown>)[lane], generatedAt))
 }
 
 /** The live ledger is GET /ledger on the bot. Unreachable, it is empty and says so. */
@@ -181,7 +207,7 @@ export async function loadLedger(options: { limit?: number; lane?: Lane } = {}):
   const query = new URLSearchParams({ limit: String(options.limit ?? 60) })
   if (options.lane) query.set('lane', options.lane)
   const feed = await readApi<LedgerFeed>(`/ledger?${query}`, {
-    check: (body) => isRecord(body) && typeof body.generatedAt === 'string' && Array.isArray(body.entries) && body.entries.every(isValidInference) && isValidTotals(body.totals),
+    check: (body) => isRecord(body) && isTimestamp(body.generatedAt) && Array.isArray(body.entries) && body.entries.every(isValidInference) && isValidTotals(body.totals, body.generatedAt as string),
   })
   if (!feed) return { source: 'unavailable', generatedAt: new Date().toISOString(), entries: [] }
   return { ...feed, source: 'live' }
@@ -193,7 +219,7 @@ export type TotalsReading = { source: 'live'; totals: Totals } | { source: 'unav
 export async function loadTotals(): Promise<TotalsReading> {
   const feed = await readApi<LedgerFeed>('/ledger?limit=1', {
     revalidate: 0,
-    check: (body) => isRecord(body) && isValidTotals(body.totals),
+    check: (body) => isRecord(body) && isValidTotals(body.totals, isTimestamp(body.generatedAt) ? body.generatedAt : undefined),
   })
   return feed?.totals ? { source: 'live', totals: feed.totals } : { source: 'unavailable' }
 }
@@ -204,8 +230,11 @@ export function formatTokens(n: number): string {
 
 /** 1.2M, 38.9M, 412k: for a place where the full number would not fit. */
 export function compactTokens(n: number): string {
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  // A count just under a unit can round up to a thousand of the unit
+  // below it (999,999 is 1000k, 999,999,999 is 1000.0M): promote those
+  // to the next unit, where they read as 1.0M and 1.00B.
+  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(2)}B`
+  if (n >= 999_500) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 10_000) return `${Math.round(n / 1_000)}k`
   return formatTokens(n)
 }

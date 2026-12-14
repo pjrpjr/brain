@@ -79,11 +79,26 @@ class SourceError(Exception):
     pass
 
 
+def _unique_object(pairs):
+    """A JSON object that names a key twice has no one meaning: keeping
+    the last would let a torn head or receipt line publish a seq (or a
+    kind, or a post id) its first value never said."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key appears twice")
+    return out
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_unique_object)
+
+
 # --- arguments -------------------------------------------------------------------------------------------
 
 
 def parse_args(argv: list[str], today: dt.date) -> dict:
     opts = {"days": str(DEFAULT_DAYS), "until": None, "log": False, "source": None}
+    seen: set[str] = set()
     args = list(argv)
     while args:
         arg = args.pop(0)
@@ -95,6 +110,13 @@ def parse_args(argv: list[str], today: dt.date) -> dict:
             continue
         if name not in ("days", "until", "source"):
             raise Usage(f"unknown argument {arg!r}")
+        if name in seen:
+            # Named twice, the flag has no one value: taking the last one
+            # silently discards the first, so a call that named two
+            # windows (or two sources) would count one of them and say
+            # nothing. Refuse it, in either spelling.
+            raise Usage(f"{name} named twice")
+        seen.add(name)
         if not eq:
             if not arg.startswith("--") or not args:
                 raise Usage(f"{arg} needs a value")
@@ -151,13 +173,18 @@ def read_local(base: str, rel: str) -> str | None:
 def read_cli(cli: str, rel: str) -> str | None:
     try:
         p = subprocess.run([cli, "fetch", json.dumps({"url": RAW + rel})],
-                           capture_output=True, text=True, timeout=TIMEOUT)
+                           capture_output=True, text=True, encoding="utf-8",
+                           timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         raise SourceError(f"{rel}: timed out after {TIMEOUT} s") from None
+    except UnicodeDecodeError:
+        # The broker answers UTF-8 JSON; an answer that is not UTF-8 is a
+        # failed read (exit 3), never repaired into a count.
+        raise SourceError(f"{rel}: the broker's answer is not UTF-8 text") from None
     except OSError as exc:
         raise SourceError(f"{rel}: {exc}") from None
     try:
-        got = json.loads(p.stdout)
+        got = _loads(p.stdout)
     except RecursionError:
         # A broker answer nested deeper than this interpreter can parse
         # (3.11's json scanner recurses per level; 600-deep fails there)
@@ -234,7 +261,7 @@ def read_head(read) -> int:
     if head_text is None:
         raise SourceError("head.json is missing: the receipts are not published")
     try:
-        seq = json.loads(head_text)["seq"]
+        seq = _loads(head_text)["seq"]
     except RecursionError:
         raise SourceError("head.json is nested too deeply") from None
     except (ValueError, TypeError, KeyError):
@@ -258,7 +285,7 @@ def load(read, first: dt.date, last: dt.date, skip: set[str] = frozenset()) -> l
             if not raw.strip():
                 continue
             try:
-                row = json.loads(raw)
+                row = _loads(raw)
             except RecursionError:
                 raise SourceError(f"{rel} line {n} is nested too deeply") from None
             except ValueError:
@@ -273,7 +300,7 @@ def x_id_date(post_id) -> dt.date | None:
     """The UTC day an X id was made on: ids are snowflakes with their time in them."""
     if isinstance(post_id, bool) or not isinstance(post_id, (str, int)):
         return None
-    text = str(post_id)
+    text = str(post_id).strip()
     if not _ASCII_DIGITS.fullmatch(text):
         return None
     try:
@@ -304,6 +331,7 @@ def quoted_days(lines: list[dict], start: dt.date, end: dt.date, first: dt.date)
 def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dict:
     skipped = 0
     seen: set[str] = set()
+    seen_seqs: set[int] = set()  # one receipt per seq: a seq read twice is one receipt
     mine: set[str] = set()  # every X post id of mine, any kind, to spot self-quotes
     posts: list[tuple[dt.datetime, str, str, str | None]] = []  # (when, id, kind, quote_of)
     newest: dt.datetime | None = None
@@ -317,23 +345,61 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
             continue
         if seq > head_seq:
             continue  # written but not yet published: neither counted nor coverage
+        if seq in seen_seqs:
+            # The chain gives each receipt one seq, so a second line with
+            # a seq already read is that receipt again, whatever post id
+            # it names: it neither counts a second original nor extends
+            # coverage past the day it claims. Its id is still one of
+            # mine, though, so a later quote of it stays a self-quote.
+            ref = row.get("ref") if isinstance(row.get("ref"), dict) else {}
+            post_id = ref.get("id")
+            if kind in ("x.post", "x.quote", "x.reply", "x.thread") \
+                    and not isinstance(post_id, bool) \
+                    and isinstance(post_id, (str, int)) and str(post_id).strip():
+                mine.add(str(post_id).strip())
+            continue
         if newest is None or when > newest:
             newest = when
-        if not kind.startswith("x."):
+        if kind not in ("x.post", "x.quote", "x.reply", "x.thread"):
+            # Only those four kinds are posts of mine. Another x.* receipt
+            # (x.like carries the liked post's id in ref.id) is coverage
+            # like any other kind: it must not claim that id in `seen`,
+            # or liking my own post, read before the post's own receipt,
+            # would swallow the original.
+            seen_seqs.add(seq)
             continue
         ref = row.get("ref") if isinstance(row.get("ref"), dict) else {}
         post_id = ref.get("id")
-        if isinstance(post_id, bool) or not isinstance(post_id, (str, int)) or not str(post_id):
+        if isinstance(post_id, bool) or not isinstance(post_id, (str, int)) \
+                or not str(post_id).strip():
             skipped += 1
             continue
-        post_id = str(post_id)
+        # Normalize like quote_of below, so a padded local id and a
+        # padded quote_of still recognize each other as a self-quote.
+        post_id = str(post_id).strip()
         if kind in ("x.post", "x.quote", "x.reply", "x.thread"):
             mine.add(post_id)
+        quote_of = ref.get("quote_of")
+        if kind == "x.quote" and (isinstance(quote_of, bool)
+                                   or not isinstance(quote_of, (str, int))
+                                   or not str(quote_of).strip()):
+            # Whether a quote is an original turns on whose post it
+            # quotes, and quote_of is the only evidence: a missing or
+            # wrong-shaped one (true, a list) is a malformed receipt,
+            # skipped like a bool id, not a quote of someone else. The
+            # post itself is still mine above, so a later quote of it
+            # is still a self-quote.
+            # Not marked seen either: a usable receipt with this id
+            # later in the log must still count.
+            skipped += 1
+            continue
+        # Only a usable receipt claims its seq, like the post id below:
+        # a malformed line above must not block a usable one with its seq.
+        seen_seqs.add(seq)
         if post_id in seen:
             continue
         seen.add(post_id)
-        quote_of = ref.get("quote_of")
-        posts.append((when, post_id, kind, None if quote_of is None else str(quote_of)))
+        posts.append((when, post_id, kind, None if quote_of is None else str(quote_of).strip()))
 
     days = {}
     day = start

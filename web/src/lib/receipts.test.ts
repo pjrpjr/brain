@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { assemble, loadReceipts, parseReceipts, receiptCount, receiptFiles, receiptLabel, receiptUrl } from "./receipts"
 
+afterEach(() => vi.unstubAllGlobals())
+
 // Three lines exactly as bin/lib/receipts.py writes them (canonical JSON,
 // sorted keys), taken from teenydroid/diary receipts/2026/11/2026-11-11.jsonl.
 const DAY_ONE = [
@@ -33,6 +35,25 @@ describe("receiptFiles", () => {
       "receipts/2026/11/2026-11-11.jsonl",
       "receipts/2026/10/2026-10-31.jsonl",
     ])
+  })
+
+  it("leaves out a day file dated after today, which cannot have been published yet", () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date("2026-11-12T12:00:00Z"))
+    try {
+      const tree = [
+        "2027/01/2027-01-01.jsonl",
+        "2026/11/2026-11-13.jsonl",
+        "2026/11/2026-11-12.jsonl",
+        "2026/11/2026-11-11.jsonl",
+      ]
+      expect(receiptFiles(tree)).toEqual([
+        "receipts/2026/11/2026-11-12.jsonl",
+        "receipts/2026/11/2026-11-11.jsonl",
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -121,8 +142,8 @@ describe("loadReceipts", () => {
         return new Response(
           JSON.stringify({
             tree: [
-              { path: "2026/11/2026-11-12.jsonl" },
-              { path: "2026/11/2026-11-11.jsonl" },
+              { path: "2026/11/2026-11-12.jsonl", type: "blob", mode: "100644" },
+              { path: "2026/11/2026-11-11.jsonl", type: "blob", mode: "100644" },
             ],
             truncated: false,
           }),
@@ -193,5 +214,35 @@ describe("assemble", () => {
     expect(result.latest).toEqual([])
     expect(result.tally).toEqual([])
     expect(result.window).toBeUndefined()
+  })
+})
+
+describe("loadReceipts", () => {
+  it("says unavailable when the receipts listing cannot be read, instead of a live chain with no receipts", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async (url: string) => {
+        if (url.includes("head.json")) return Response.json({ seq: 5 })
+        return Response.json({ tree: [{ path: "2026/11/2026-11-11.jsonl", type: "blob", mode: "100644" }], truncated: true })
+      },
+    )
+    const result = await loadReceipts()
+    expect(result.source).toBe("unavailable")
+    expect(result.latest).toEqual([])
+    expect(result.tally).toEqual([])
+  })
+
+  it("says unavailable when the receipts directory is missing but the head says receipts exist", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async (url: string) => {
+        if (url.includes("head.json")) return Response.json({ seq: 5 })
+        return new Response(null, { status: 404 })
+      },
+    )
+    const result = await loadReceipts()
+    expect(result.source).toBe("unavailable")
+    expect(result.latest).toEqual([])
+    expect(result.tally).toEqual([])
   })
 })

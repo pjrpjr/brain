@@ -1475,8 +1475,15 @@ def git_env() -> dict[str, str]:
 
 def git(where: list[str], *args: str, check: bool = True, input: str | None = None,
         env: Mapping[str, str] | None = None) -> str:
-    done = subprocess.run(["git", *where, "-c", "core.hooksPath=/dev/null", *args], capture_output=True,
-                          text=True, env={**git_env(), **(env or {})}, input=input)
+    try:
+        done = subprocess.run(["git", *where, "-c", "core.hooksPath=/dev/null", *args], capture_output=True,
+                              text=True, encoding="utf-8", env={**git_env(), **(env or {})}, input=input)
+    except UnicodeError:
+        # A candidate tree can hold a name or a file's text that is not
+        # UTF-8 (a lab core writing raw bytes); git's -z name lists and its
+        # diff print those bytes as they are. That candidate is refused
+        # like any other git failure, not a decode crash of the run.
+        raise EvolveError(f"git {' '.join(args[:3])}: what git printed is not UTF-8") from None
     if check and done.returncode != 0:
         raise EvolveError(f"git {' '.join(args[:3])}: {done.stderr.strip()[-400:]}")
     return done.stdout
@@ -1904,8 +1911,14 @@ class AskProposer:
                 f"evolve:{request['gen']}:{request['cand']}:{uuid.uuid4().hex[:8]}"]
         for attempt in range(2 if retry else 1):
             try:
-                done = subprocess.run(argv, input=message, capture_output=True, text=True, env=code_env(),
-                                      timeout=900)
+                done = subprocess.run(argv, input=message, capture_output=True, text=True, encoding="utf-8",
+                                      env=code_env(), timeout=900)
+            except UnicodeDecodeError:
+                # The agent answers UTF-8 text (named above, so the locale
+                # never decides); bytes that are not UTF-8 are a turn that
+                # never answered, deferred like a timeout, never repaired
+                # into an answer and never a crash out of the generation.
+                raise ProposerTurnFailed("the proposer's turn answered bytes that are not UTF-8 text") from None
             except subprocess.TimeoutExpired:
                 raise ProposerTurnFailed("the proposer's turn took over 900 s") from None
             except OSError as exc:
@@ -2030,8 +2043,10 @@ class EvolverProposer:
         argv = [str(CODE / "bin" / "ask"), "--agent", self.cfg["EVOLVE_EVOLVER_AGENT"], "--cwd", str(tree),
                 "--thread", f"evolve:{request['gen']}:{request['cand']}:{uuid.uuid4().hex[:8]}"]
         try:
-            done = subprocess.run(argv, input=message, capture_output=True,
-                                  text=True, env=code_env(**lab.env()), timeout=1800)
+            done = subprocess.run(argv, input=message, capture_output=True, text=True, encoding="utf-8",
+                                  env=code_env(**lab.env()), timeout=1800)
+        except UnicodeDecodeError:
+            raise EvolveError("the evolver's turn answered bytes that are not UTF-8 text") from None
         except subprocess.TimeoutExpired:
             raise EvolveError("the evolver's turn took over 1800 s") from None
         finally:
@@ -3324,7 +3339,9 @@ class AskReviewer:
             argv += ["--model", self.model]
         try:
             done = subprocess.run(argv, input='Answer with JSON only: {"verdict": "approve", "findings": []}',
-                                  capture_output=True, text=True, env=code_env(), timeout=300)
+                                  capture_output=True, text=True, encoding="utf-8", env=code_env(), timeout=300)
+        except UnicodeDecodeError:
+            raise ReviewTurnFailed("the reviewer's probe answered bytes that are not UTF-8 text") from None
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise ReviewTurnFailed(f"the reviewer's probe did not finish: {exc}"[:300]) from None
         if done.returncode != 0:
@@ -3337,7 +3354,9 @@ class AskReviewer:
             argv += ["--model", self.model]
         try:
             done = subprocess.run(argv, input=render_review(request), capture_output=True, text=True,
-                                  env=code_env(), timeout=900)
+                                  encoding="utf-8", env=code_env(), timeout=900)
+        except UnicodeDecodeError:
+            raise ReviewTurnFailed("the reviewer's turn answered bytes that are not UTF-8 text") from None
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise ReviewTurnFailed(f"the reviewer's turn did not finish: {exc}"[:300]) from None
         if done.returncode != 0:
@@ -3716,6 +3735,10 @@ def _judge_notes(entry: Mapping[str, Any], heldout_ids: set[str]) -> list[Json]:
     try:
         report = json.loads((evolve_dir() / rel).read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
+        return []
+    # A report that parses but is not an object (a list, a string) has no
+    # pairs: it reads as no notes, the same fallback as an unreadable one.
+    if not isinstance(report, dict):
         return []
     return lost_pairs(report, heldout_ids)[:6]
 
@@ -4771,9 +4794,16 @@ class Baseline:
 
     def tasks(self) -> set[str]:
         try:
-            return set(json.loads((self.folder / "tasks.json").read_text(encoding="utf-8")))
+            raw = json.loads((self.folder / "tasks.json").read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError, TypeError):
             return set()
+        # A task list that is not a list of strings (an object, a string)
+        # is no task list: set() of it would be its keys or its characters,
+        # and missing() would then skip drafting a baseline that is really
+        # missing. Only a list of strings reads as tasks.
+        if not isinstance(raw, list) or not all(isinstance(t, str) for t in raw):
+            return set()
+        return set(raw)
 
     def missing(self, tasks: Iterable[str]) -> list[str]:
         return sorted(set(tasks) - self.tasks())
@@ -5367,7 +5397,11 @@ def doctor_red() -> str | None:
         return None
     if not isinstance(report, dict) or report.get("ok") is not False:
         return None
-    failed = [c.get("check") for c in report.get("checks", []) if isinstance(c, dict) and c.get("status") == "fail"]
+    # A checks field that is not a list (null, a string) is no list of
+    # checks: the doctor is still red, but no check is named.
+    checks = report.get("checks")
+    checks = checks if isinstance(checks, list) else []
+    failed = [c.get("check") for c in checks if isinstance(c, dict) and c.get("status") == "fail"]
     return ", ".join(str(f) for f in failed[:5]) or "it failed"
 
 
@@ -7596,9 +7630,30 @@ def resumable() -> int | None:
     for gen in reversed(cut):
         try:
             meta = json.loads((gen_dir(gen) / "generation.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             meta = {}
-        if resume_gen is None and isinstance(meta.get("learnings"), list):
+        if not isinstance(meta, dict):
+            meta = {}
+        # Only a generation I can actually resume counts: one whose meta is
+        # an object naming its learnings and its base. Anything else (torn
+        # by a partial write, nested too deeply, not an object, or from
+        # before a base was recorded) is interrupted, not a crash, and the
+        # run below would fail on meta["base"] for a base-less one — an
+        # empty base is no commit to resume from either. Every
+        # learning must be a mapping naming the fields the resume path
+        # reads — run() indexes learning["id"] for each pick, and
+        # learning_text() then reads learning["section"] and
+        # learning["text"] — so a learning missing any of them (a bare
+        # number, {}, or {"id": ...} alone) would crash the resumed run
+        # the same way.
+        learnings = meta.get("learnings")
+        if (resume_gen is None and isinstance(learnings, list)
+                and all(isinstance(learning, dict)
+                        and isinstance(learning.get("id"), str)
+                        and isinstance(learning.get("section"), str)
+                        and isinstance(learning.get("text"), str)
+                        for learning in learnings)
+                and isinstance(meta.get("base"), str) and meta["base"]):
             resume_gen = gen
             continue
         write_json(gen_dir(gen) / "result.json", {"gen": gen, "interrupted": True, "at": iso(now()),
@@ -7663,7 +7718,16 @@ def send_back(cfg: Config, cand: Json, heldout_ids: set[str], findings: list[Jso
             report = json.loads((evolve_dir() / cand["report"]).read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
             report = {}
-    if (cand.get("eval") or {}).get("fences") or report.get("fences") or (report.get("heldout") or {}).get("fences"):
+    # A report that parses but is not an object (a list, a string) carries
+    # no fences: it reads as empty, the same fallback as an unreadable one.
+    # The held-out section is read the same way — a truthy non-object there
+    # has no fences either.
+    if not isinstance(report, dict):
+        report = {}
+    heldout = report.get("heldout")
+    if not isinstance(heldout, dict):
+        heldout = {}
+    if (cand.get("eval") or {}).get("fences") or report.get("fences") or heldout.get("fences"):
         return False
     rounds[-1]["eval"] = {"verdict": cand.get("verdict"),
                           "reason": str((cand.get("reason") if findings else None) or cand.get("eval_reason")

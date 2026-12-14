@@ -57,6 +57,105 @@ class PostQueueTest(unittest.TestCase):
         self.assertEqual(code, 0, data)
         return data["entry"]
 
+    def test_a_new_entry_never_reuses_an_id_already_in_the_queue(self):
+        # refused/sent act on the first entry with the id named, so a
+        # fresh entry minted with an existing id would make both
+        # commands act on the older entry. The mint retries instead,
+        # and a queue already carrying one id twice is unreadable.
+        first = self.add("notes/first.md")
+        minted = iter([first["id"], "f00df00d"])
+        real_uuid4 = post_queue.uuid.uuid4
+        post_queue.uuid.uuid4 = lambda: type("U", (), {"hex": next(minted) + "0" * 24})()
+        try:
+            second = self.add("notes/second.md")
+        finally:
+            post_queue.uuid.uuid4 = real_uuid4
+        self.assertEqual(second["id"], "f00df00d")
+        self.assertNotEqual(second["id"], first["id"])
+        Path(self.queue).write_text(
+            json.dumps({**first, "ref": "notes/a.md"}) + "\n"
+            + json.dumps({**first, "ref": "notes/b.md"}) + "\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                post_queue.load_queue(self.queue)
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_an_extra_positional_argument_is_refused_not_discarded(self):
+        # A word past the command's own arguments used to be silently
+        # dropped: `sent <id> later` closed the entry and `add <ref> 0
+        # <expiry> urgent` queued it, so a mistyped command looked like
+        # it had done what was asked.
+        entry = self.add("notes/draft.md")
+        for argv in (["add", "notes/other.md", "0", T3, "urgent", "--now", T0],
+                     ["next", T0, "later"],
+                     ["refused", entry["id"], "gap", "later", "--now", T0],
+                     ["sent", entry["id"], "later", "--now", T0],
+                     ["stats", T0, "later"]):
+            with self.subTest(argv=argv):
+                code, _ = self.run_tool(*argv)
+                self.assertEqual(code, 1)
+        entries = post_queue.load_queue(self.queue)
+        self.assertEqual([(e["ref"], e["status"]) for e in entries],
+                         [("notes/draft.md", "queued")])
+
+    def test_an_expiry_that_can_never_be_due_is_refused_not_queued(self):
+        # Due means ready has passed and expiry has not. An expiry in the
+        # past, or at/before the ready time, queued happily and then
+        # expired without ever being returned by `next`: a success answer
+        # for a post that was already lost.
+        for argv in (["add", "notes/past.md", "0", "2026-12-03T05:00:00Z", "--now", T0],
+                     ["add", "notes/late.md", "--ready", T3, "--expires", T2, "--now", T0],
+                     ["add", "notes/same.md", "--ready", T3, "--expires", T3, "--now", T0],
+                     # Stored whole seconds: ready .100 and expiry .900
+                     # in one second are one stored instant, never due.
+                     ["add", "notes/fraction.md", "--ready", "2026-12-04T06:00:00.100Z",
+                      "--expires", "2026-12-04T06:00:00.900Z", "--now", T0]):
+            with self.subTest(argv=argv):
+                code, _ = self.run_tool(*argv)
+                self.assertEqual(code, 1)
+        # A sub-1000 year must roundtrip through the stored format:
+        # a clean refusal, not a traceback from comparing against None.
+        code, _ = self.run_tool("add", "notes/old.md", "--expires",
+                                "0999-06-01T00:00:00Z", "--now", T0)
+        self.assertEqual(code, 1)
+        self.assertEqual(post_queue.load_queue(self.queue), [])
+        entry = self.add("notes/ok.md", expiry=T3, ready=T1)
+        self.assertEqual(entry["status"], "queued")
+
+    def test_a_value_named_twice_is_refused_not_discarded(self):
+        # The plain-word form and the flag form name the same value, so
+        # giving both used to discard one silently: `refused <id> voice
+        # --reason gap` recorded a retryable gap refusal instead of the
+        # needs-rewrite the voice word asked for. A repeated flag and a
+        # flag that belongs to another command were discarded the same way.
+        entry = self.add("notes/draft.md")
+        for argv in (["next", T0, "--now", T1],
+                     ["refused", entry["id"], "voice", "--reason", "gap",
+                      "--now", T0],
+                     ["stats", T0, "--since", T1],
+                     ["refused", entry["id"], "--reason", "voice",
+                      "--reason", "gap", "--now", T0],
+                     ["next", "--now", T0, "--now", T1],
+                     ["sent", entry["id"], "--reason", "gap", "--now", T0],
+                     ["next", "--kind", "release", "--now", T0]):
+            with self.subTest(argv=argv):
+                code, _ = self.run_tool(*argv)
+                self.assertEqual(code, 1)
+        entries = post_queue.load_queue(self.queue)
+        self.assertEqual([(e["ref"], e["status"], e["refusals"])
+                          for e in entries],
+                         [("notes/draft.md", "queued", [])])
+
+    def test_a_conflicting_value_is_refused_before_the_queue_is_touched(self):
+        # The refusal is a usage error, so it must not create the queue
+        # directory or its lock file on the way to saying no.
+        queue = Path(self.tmp.name) / "new-post-queue" / "q.jsonl"
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = post_queue.main(["--queue", str(queue), "next", T0,
+                                    "--now", T1])
+        self.assertEqual(code, 1)
+        self.assertFalse(queue.parent.exists())
+
     def test_add_twice_leaves_one_entry(self):
         first = self.add("notes/draft-embryo.md", "5")
         code, data = self.run_tool("add", "notes/draft-embryo.md", "5", "--now", T0)
@@ -113,6 +212,69 @@ class PostQueueTest(unittest.TestCase):
         _, stats = self.run_tool("stats", "--days", "7", "--now", T3)
         self.assertEqual(stats["no_slot_refused"], 2)
         self.assertEqual(stats["refused"], 2)
+
+    def test_next_orders_by_utc_ready_time_not_the_raw_offset_string(self):
+        # A legacy row ready at 05:00+05:00 was ready at 00:00Z, an hour
+        # before a row ready at 01:00Z, so I return the offset row first
+        # even though its raw stored string sorts later.
+        rows = [
+            {"id": "offset01", "ref": "notes/offset.md", "priority": 0,
+             "kind": "thought", "status": "queued",
+             "ready": "2026-01-01T05:00:00+05:00",
+             "added": "2026-01-01T05:00:00+05:00", "expires": None,
+             "next_try": None, "refusals": [], "refusal_count": 0},
+            {"id": "zulu0001", "ref": "notes/zulu.md", "priority": 0,
+             "kind": "thought", "status": "queued",
+             "ready": "2026-01-01T01:00:00Z",
+             "added": "2026-01-01T01:00:00Z", "expires": None,
+             "next_try": None, "refusals": [], "refusal_count": 0},
+        ]
+        Path(self.queue).write_text(
+            "".join(json.dumps(row) + chr(10) for row in rows),
+            encoding="utf-8")
+        code, data = self.run_tool("next", "--now", "2026-01-01T02:00:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], "offset01")
+
+    def test_next_orders_by_sub_second_ready_time(self):
+        # I keep the fraction in my age key, so a row ready at
+        # .100Z is older than one ready at .900Z even when the
+        # younger row carries the higher priority.
+        rows = [
+            {"id": "late0900", "ref": "notes/late.md", "priority": 1,
+             "kind": "thought", "status": "queued",
+             "ready": "2026-01-01T01:00:00.900Z",
+             "added": "2026-01-01T01:00:00.900Z", "expires": None,
+             "next_try": None, "refusals": [], "refusal_count": 0},
+            {"id": "early0100", "ref": "notes/early.md", "priority": 0,
+             "kind": "thought", "status": "queued",
+             "ready": "2026-01-01T01:00:00.100Z",
+             "added": "2026-01-01T01:00:00.100Z", "expires": None,
+             "next_try": None, "refusals": [], "refusal_count": 0},
+        ]
+        Path(self.queue).write_text(
+            "".join(json.dumps(row) + chr(10) for row in rows),
+            encoding="utf-8")
+        code, data = self.run_tool("next", "--now", "2026-01-01T02:00:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], "early0100")
+
+
+    def test_an_entry_with_no_id_is_unreadable_not_unclosable(self):
+        # next would hand an id-less entry out, but refused/sent name an
+        # entry by id, so it could never be closed and would block
+        # re-adding its ref as already queued. The load refuses it
+        # (exit 2), empty id included; a legacy row with an id still
+        # loads (below).
+        for row in ({"ref": "notes/a.md", "kind": "thought",
+                     "status": "queued", "added": T0, "ready": T0},
+                    {"id": "", "ref": "notes/a.md", "kind": "thought",
+                     "status": "queued", "added": T0, "ready": T0}):
+            Path(self.queue).write_text(json.dumps(row) + "\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    post_queue.load_queue(self.queue)
+            self.assertEqual(caught.exception.code, 2)
 
     def test_legacy_entry_without_new_fields_still_loads_and_runs(self):
         legacy = {"id": "legacy01", "ref": "notes/legacy.md", "priority": 4,
@@ -267,7 +429,7 @@ class PostQueueTest(unittest.TestCase):
         parked = self.add("notes/draft-parked.md", "10")
         for _ in range(3):
             self.run_tool("refused", parked["id"], "--reason", "other", "--now", T0)
-        expired = self.add("notes/draft-old.md", "8", "2026-12-03T05:00:00Z")
+        expired = self.add("notes/draft-old.md", "8", "2026-12-03T05:00:00Z", now="2026-12-03T04:00:00Z")
         self.assertEqual(expired["expires"], "2026-12-03T05:00:00Z")
         code, data = self.run_tool("next", "--now", T1)
         self.assertEqual(code, 0)
@@ -277,7 +439,7 @@ class PostQueueTest(unittest.TestCase):
         self.assertNotEqual(data["entry"]["id"], parked["id"])
 
     def test_next_never_returns_expired_parked_or_needs_rewrite(self):
-        expired = self.add("notes/draft-old.md", "9", "2026-12-03T05:00:00Z")
+        expired = self.add("notes/draft-old.md", "9", "2026-12-03T05:00:00Z", now="2026-12-03T04:00:00Z")
         rewrite = self.add("notes/draft-voice.md", "9")
         self.run_tool("refused", rewrite["id"], "--reason", "voice", "--now", T0)
         code, data = self.run_tool("next", "--now", T1)
@@ -456,6 +618,22 @@ class PostQueueTest(unittest.TestCase):
         # parse_time itself never crashes on a non-string time either.
         for bad in (123, True, 1.5, ["2026-01-01"]):
             self.assertIsNone(post_queue.parse_time(bad))
+
+    def test_a_queue_line_that_names_a_key_twice_is_unreadable(self):
+        # A plain json load keeps the last duplicate, so a line naming
+        # status twice (queued, then sent) loaded as a sent entry: the
+        # post was closed by a value its first status never said. The
+        # writer never names a key twice, so the line is unreadable.
+        Path(self.queue).write_text(
+            '{"id": "a1", "ref": "r", "kind": "thought",'
+            ' "status": "queued", "status": "sent"}\n', encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                post_queue.main(["--queue", self.queue, "next", "--now", T1])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("unreadable line", err.getvalue())
 
     def test_a_queue_line_nested_too_deeply_is_an_unreadable_line_not_a_traceback(self):
         # A queue line nested deeper than this interpreter can parse (json

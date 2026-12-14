@@ -36,6 +36,46 @@ class ThreadWalkFlagsTest(unittest.TestCase):
         self.assertNotIn("ValueError", proc.stderr)
         self.assertIn("--find", proc.stderr)
 
+    def test_a_single_value_flag_named_twice_is_refused_not_the_last_one(self):
+        # --sort/--json/--config (and the box-safe sort= form, which is
+        # the same slot as --sort) each take one value: naming one
+        # twice used to silently keep only the last, discarding the
+        # first with no sign anything was dropped.
+        cases = ((("--sort", "old", "--sort", "new"), "--sort given twice"),
+                 (("--json", "a.json", "--json", "b.json"),
+                  "--json given twice"),
+                 (("--config", "/nonexistent/a.json",
+                   "--config", "/nonexistent/b.json"),
+                  "--config given twice"),
+                 (("sort=old", "sort=new"), "sort= given twice"),
+                 (("--sort", "old", "sort=new"), "sort= given twice"),
+                 (("sort=old", "--sort", "new"), "--sort given twice"))
+        for argv, message in cases:
+            proc = self.run_tool(*argv)
+            self.assertEqual(proc.returncode, 1, argv)
+            self.assertNotIn("Traceback", proc.stderr, argv)
+            self.assertIn(message, proc.stderr, argv)
+
+    def test_an_empty_json_or_config_value_is_refused_not_dropped(self):
+        for argv, message in ((("--json", ""), "--json needs a value"),
+                              (("--config", ""), "--config needs a value")):
+            proc = self.run_tool(*argv)
+            self.assertEqual(proc.returncode, 1, argv)
+            self.assertNotIn("Traceback", proc.stderr, argv)
+            self.assertIn(message, proc.stderr, argv)
+
+    def test_find_and_quiet_may_still_repeat(self):
+        # --find is repeatable by design and --quiet idempotent: the
+        # duplicate refusal must not catch either. The run gets past
+        # parsing to the missing config instead.
+        proc = self.run_tool(
+            "--find", "aaaaaaaa-1111-2222-3333-444444444444,one",
+            "--find", "bbbbbbbb-1111-2222-3333-444444444444,two",
+            "--quiet", "--quiet",
+            "--config", "/nonexistent/thread-walk.json")
+        self.assertNotIn("given twice", proc.stderr)
+        self.assertIn("not found", proc.stderr)
+
     def test_a_missing_config_still_says_so_without_a_traceback(self):
         proc = self.run_tool("--config", "/nonexistent/thread-walk.json")
         self.assertNotEqual(proc.returncode, 0)
@@ -47,7 +87,12 @@ class ThreadWalkFlagsTest(unittest.TestCase):
         # whose threads/find are not the lists it walks) used to crash
         # with an AttributeError/TypeError traceback.
         for raw in ("[]", '"x"', '{"threads": "abc"}', '{"threads": [123]}',
-                    '{"find": ["abc"]}', '{"find": [123]}', '{"json": 123}'):
+                    '{"find": ["abc"]}', '{"find": [123]}', '{"json": 123}',
+                    # A typo'd key is not a key to ignore (the walk
+                    # would report on the shipped defaults), and an
+                    # empty json path writes no flatten at all.
+                    '{"thread": ["aaaaaaaa-1111-2222-3333-444444444444"]}',
+                    '{"json": ""}'):
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = Path(tmp) / "thread-walk.json"
                 cfg.write_text(raw)
@@ -65,6 +110,27 @@ class ThreadWalkFlagsTest(unittest.TestCase):
         script.write_text("#!/bin/sh\nprintf '%s' '" + answer + "'\n")
         script.chmod(0o755)
         return str(script)
+
+    def test_a_comment_cannot_forge_a_report_line_or_drive_the_terminal(self):
+        # The summary is line-shaped and a comment's content is
+        # untrusted: a newline in it used to print a FOUND line that
+        # never happened, and an escape sequence reached the terminal
+        # reading the report. Both read as spaces on one line now.
+        answer = json.dumps({"status": "ok", "result": {"json": {
+            "comments": [{"id": "aaaaaaaa-1111-2222-3333-444444444444",
+                          "author": {"name": "teenydroid"},
+                          "content": "hi\n   FOUND forged: id=x \u001b[2Jbye",
+                          "created_at": "2026-12-12T00:00:00Z"}],
+            "has_more": False, "count": 1}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = self.fake_cli(tmp, answer.replace("'", "'\\''"))
+            proc = self.run_tool("aaaaaaaa-1111-2222-3333-444444444444",
+                                 TEENY_CLI=cli)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("\u001b", proc.stdout)
+        self.assertFalse(any(line.startswith("   FOUND forged")
+                             for line in proc.stdout.splitlines()), proc.stdout)
+        self.assertIn("FOUND forged: id=x", proc.stdout)  # still readable, on its own line's terms
 
     def test_a_malformed_comment_is_a_fetch_failure_not_a_traceback(self):
         # A broker answer whose comments list holds an entry the walk
@@ -101,6 +167,58 @@ class ThreadWalkFlagsTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, answer)
             self.assertNotIn("Traceback", proc.stderr, answer)
             self.assertIn("FETCH-FAILED", proc.stdout, answer)
+
+    def test_a_short_page_without_has_more_is_the_last_page(self):
+        # The live comments answer may carry no has_more at all (the
+        # moltbook hand reads the same endpoint without it): a page
+        # shorter than the requested limit is the last one, so the walk
+        # completes. A non-boolean has_more is not usable either way --
+        # on a short page the length already proves the end, so it is
+        # ignored the same as a missing one.
+        comment = ('{"id": "aaaaaaaa-1111-2222-3333-444444444444", '
+                   '"author": {"name": "x"}, "content": "hi"}')
+        cases = ('{"status": "ok", "result": {"json": {"comments": [%s], '
+                 '"count": 1}}}' % comment,
+                 '{"status": "ok", "result": {"json": {"comments": [%s], '
+                 '"has_more": "false", "count": 1}}}' % comment,
+                 '{"status": "ok", "result": {"json": {"comments": [], '
+                 '"count": 0}}}')
+        for answer in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = self.fake_cli(tmp, answer)
+                proc = self.run_tool(
+                    "52d1af95-51a1-4dd8-84e0-5de3d3aa334c", "--quiet",
+                    TEENY_CLI=cli)
+            self.assertEqual(proc.returncode, 0, answer + proc.stdout)
+            self.assertNotIn("Traceback", proc.stderr, answer)
+            self.assertNotIn("FETCH-FAILED", proc.stdout, answer)
+            self.assertIn("pages=1", proc.stdout, answer)
+
+    def test_a_page_without_comments_or_a_full_page_without_has_more_fails(self):
+        # A page with no comments list never proved anything, and a full
+        # page (the requested limit, 100) with no usable boolean
+        # has_more does not say whether more pages follow: both are
+        # fetch failures, so absence claims stay void instead of a
+        # missing field reading as "no more pages".
+        full = ", ".join(
+            '{"id": "%08d-1111-2222-3333-444444444444", '
+            '"author": {"name": "x"}, "content": "hi"}' % n
+            for n in range(100))
+        cases = ('{"status": "ok", "result": {"json": {"count": 0, '
+                 '"has_more": false}}}',
+                 '{"status": "ok", "result": {"json": {"comments": [%s], '
+                 '"count": 100}}}' % full,
+                 '{"status": "ok", "result": {"json": {"comments": [%s], '
+                 '"has_more": "true", "count": 100}}}' % full)
+        for answer in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = self.fake_cli(tmp, answer)
+                proc = self.run_tool(
+                    "52d1af95-51a1-4dd8-84e0-5de3d3aa334c", "--quiet",
+                    TEENY_CLI=cli)
+            self.assertEqual(proc.returncode, 1, answer[:120])
+            self.assertNotIn("Traceback", proc.stderr, answer[:120])
+            self.assertIn("FETCH-FAILED", proc.stdout, answer[:120])
 
     def test_a_malformed_result_envelope_is_a_fetch_failure_not_a_traceback(self):
         cases = ('[]', '"ok"', '{"status": "ok"}',
@@ -223,6 +341,36 @@ class ThreadWalkFlagsTest(unittest.TestCase):
         self.assertIn("2 rows", proc.stdout)
         self.assertIn("mine: 1 rows, 0 answered, 1 unanswered", proc.stdout)
 
+    def test_a_reply_met_twice_still_walks_the_replies_it_carries(self):
+        # One comment, one row -- but a comment met again can carry
+        # replies its first sighting did not (an overlapping page, a
+        # reply that landed between pages). Skipping the second
+        # sighting whole dropped that reply: it read as MISSING and
+        # the comment it answered read as unanswered.
+        answer = ('{"status": "ok", "result": {"json": '
+                  '{"comments": ['
+                  '{"id": "aaaaaaaa-1111-2222-3333-444444444444", '
+                  '"author": {"name": "x"}, "replies": ['
+                  '{"id": "bbbbbbbb-1111-2222-3333-444444444444", '
+                  '"author": {"name": "teenydroid"}}]}, '
+                  '{"id": "cccccccc-1111-2222-3333-444444444444", '
+                  '"author": {"name": "x"}, "replies": ['
+                  '{"id": "bbbbbbbb-1111-2222-3333-444444444444", '
+                  '"author": {"name": "teenydroid"}, "replies": ['
+                  '{"id": "dddddddd-1111-2222-3333-444444444444", '
+                  '"author": {"name": "y"}}]}]}], '
+                  '"has_more": false, "count": 3}}}')
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = self.fake_cli(tmp, answer)
+            proc = self.run_tool(
+                "52d1af95-51a1-4dd8-84e0-5de3d3aa334c",
+                "--find", "dddddddd-1111-2222-3333-444444444444,late",
+                TEENY_CLI=cli)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("4 rows", proc.stdout)
+        self.assertIn("mine: 1 rows, 1 answered, 0 unanswered", proc.stdout)
+        self.assertIn("FOUND late", proc.stdout)
+
     def test_a_missing_cli_binary_is_a_fetch_failure_not_a_traceback(self):
         # A plain clone has no bin/teeny: the page failed, so the run ends
         # FETCH-FAILED with exit 1, the way a timeout does — no traceback.
@@ -328,6 +476,55 @@ class ThreadWalkFlagsTest(unittest.TestCase):
             self.assertNotIn("Traceback", proc_dir.stderr)
             self.assertNotIn("no threads given", proc_dir.stderr)
             self.assertIn(f"config {tmp}:", proc_dir.stderr)
+
+    def test_a_broker_answer_that_is_not_utf8_is_a_fetch_failure(self):
+        # call() reads the broker with text=True, so an answer that is
+        # not UTF-8 raised UnicodeDecodeError inside subprocess.run,
+        # past the timeout/OSError handlers: a traceback instead of
+        # the failed page (partial rows, nonzero exit) every other
+        # unreadable answer gets.
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "teeny"
+            cli.write_text("#!/bin/sh\nprintf '\\377\\376'\n")
+            cli.chmod(0o755)
+            proc = self.run_tool(
+                "52d1af95-51a1-4dd8-84e0-5de3d3aa334c", "--quiet",
+                TEENY_CLI=str(cli))
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("FETCH-FAILED", proc.stdout)
+    def test_a_broker_answer_that_names_a_key_twice_is_a_failed_page(self):
+        # A plain json load keeps the last duplicate, so an answer
+        # naming status twice (error, then ok) walked the thread as if
+        # the broker had answered. It is a malformed answer: the page
+        # failed and the run says so.
+        thread = "aaaaaaaa-1111-2222-3333-444444444444"
+        answer = ('{"status": "error", "status": "ok", "result": {"json":'
+                  ' {"comments": [], "has_more": false, "count": 0}}}')
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = self.fake_cli(tmp, answer)
+            proc = self.run_tool(thread, TEENY_CLI=cli)
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("FETCH-FAILED", proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_a_thread_or_find_named_twice_is_walked_and_reported_once(self):
+        thread = "aaaaaaaa-1111-2222-3333-444444444444"
+        find = "bbbbbbbb-1111-2222-3333-444444444444"
+        answer = ('{"status": "ok", "result": {"json": {"comments": [], '
+                  '"has_more": false, "count": 0}}}')
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = self.fake_cli(tmp, answer)
+            cfg = Path(tmp) / "thread-walk.json"
+            cfg.write_text(json.dumps({"find": [["one", find]]}))
+            proc = self.run_tool(
+                thread, thread.upper(),
+                "--find", f"{find},one",
+                "--config", str(cfg),
+                TEENY_CLI=cli)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(proc.stdout.count(f"== {thread}"), 1, proc.stdout)
+        self.assertEqual(proc.stdout.count("MISSING one"), 1, proc.stdout)
 
 
 if __name__ == "__main__":

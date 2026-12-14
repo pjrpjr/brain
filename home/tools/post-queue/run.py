@@ -102,7 +102,11 @@ def parse_time(text):
 def fmt_time(dt):
     if dt is None:
         return None
-    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    utc = dt.astimezone(datetime.timezone.utc)
+    # strftime %Y does not zero-pad years below 1000 on every platform,
+    # which would store a time parse_time cannot read back.
+    return (f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
+            f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}Z")
 
 
 def now_utc():
@@ -123,6 +127,20 @@ def default_queue_path():
     return os.path.join(base, "post-queue.jsonl")
 
 
+def _unique_object(pairs):
+    """A JSON object that names a key twice has no one meaning: keeping
+    the last would silently drop the first value with no sign it was
+    there. A torn queue line naming `status` twice could close an entry its first status left queued."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key appears twice")
+    return out
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_unique_object)
+
+
 def _is_entry(row):
     """A queue row the commands can run without crashing: an object whose
     typed fields have the types the tool itself writes. A hand edit, a
@@ -130,7 +148,14 @@ def _is_entry(row):
     load below reports it instead of a command crashing on it later."""
     if not isinstance(row, dict):
         return False
-    for key in ("id", "ref", "kind", "status"):
+    # Every entry the tool writes carries an id, and refused/sent name
+    # an entry by it: a row with no id (or an empty one) could be handed
+    # out by next and then never closed or refused, and would block
+    # re-adding its ref as already queued. It is unreadable, like any
+    # other row the commands cannot run safely.
+    if not isinstance(row.get("id"), str) or not row["id"]:
+        return False
+    for key in ("ref", "kind", "status"):
         if key in row and not isinstance(row[key], str):
             return False
     for key in ("added", "ready", "expires", "next_try"):
@@ -159,11 +184,12 @@ def load_queue(path):
         print(f"post-queue: cannot read {path}: {e}", file=sys.stderr)
         raise SystemExit(2)
     entries = []
+    seen_ids = set()
     for line in lines:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = _loads(line)
         except (ValueError, RecursionError):
             # A line nested deeper than this interpreter can parse (json
             # recurses per level) or carrying an integer past int_max_str_digits
@@ -174,6 +200,15 @@ def load_queue(path):
         if not _is_entry(row):
             print(f"post-queue: unreadable line in {path}: {line[:80]!r}", file=sys.stderr)
             raise SystemExit(2)
+        # An id names one entry: refused/sent act on the first match, so
+        # two entries sharing an id would close or refuse whichever came
+        # first, not the one named. That queue is unreadable, not a
+        # queue with a spare entry.
+        if row.get("id") is not None:
+            if row["id"] in seen_ids:
+                print(f"post-queue: unreadable line in {path}: {line[:80]!r}", file=sys.stderr)
+                raise SystemExit(2)
+            seen_ids.add(row["id"])
         entries.append(row)
     return entries
 
@@ -236,7 +271,11 @@ def close_expired(entries, at):
 
 
 def split_flags(argv):
-    """Split --flag value pairs out of argv; the rest are positionals."""
+    """Split --flag value pairs out of argv; the rest are positionals.
+
+    A flag given twice raises ValueError: keeping only the last value
+    would silently discard the first, so `--reason voice --reason gap`
+    recorded a refusal nobody asked for."""
     flags = {}
     positional = []
     i = 0
@@ -244,6 +283,8 @@ def split_flags(argv):
         arg = argv[i]
         if arg in ("--queue", "--now", "--reason", "--since", "--days",
                    "--kind", "--ready", "--expires") and i + 1 < len(argv):
+            if arg[2:] in flags:
+                raise ValueError(f"{arg} given twice")
             flags[arg[2:]] = argv[i + 1]
             i += 2
         else:
@@ -257,9 +298,14 @@ def fail(message):
     return 1
 
 
-def new_entry(ref, priority, expires, at, kind="thought", ready=None):
+def new_entry(ref, priority, expires, at, kind="thought", ready=None, taken=()):
+    # Eight hex digits collide sooner than they look, and an id that
+    # names two entries makes refused/sent act on the first of them.
+    entry_id = uuid.uuid4().hex[:8]
+    while entry_id in taken:
+        entry_id = uuid.uuid4().hex[:8]
     return {
-        "id": uuid.uuid4().hex[:8],
+        "id": entry_id,
         "ref": ref,
         "kind": kind,
         "priority": priority,
@@ -298,7 +344,7 @@ def next_score(entry, at):
         0 if entry.get("kind", "thought") == "release" else 1,
         0 if stale else 1,
         fmt_time(expires) if stale else "",
-        entry.get("ready") or entry.get("added") or "",
+        (ready_dt.isoformat(timespec="microseconds") if (ready_dt := parse_time(entry.get("ready") or entry.get("added"))) else ""),
         -int(entry.get("priority", 0)),
         entry.get("id", ""),
     )
@@ -323,6 +369,17 @@ def cmd_add(flags, pos, at):
     ready = parse_time(flags["ready"]) if "ready" in flags else at
     if ready is None:
         return fail(f"ready must be an ISO 8601 time, got {flags['ready']!r}")
+    if expires is not None:
+        # Due means ready has passed and expiry has not: an expiry at or
+        # before now, or at or before the ready time, can never be due,
+        # so queueing it would only report success for a post that is
+        # already lost. Refuse it where the times are named. The queue
+        # stores whole seconds (fmt_time), so compare the stored times:
+        # ready .100 and expiry .900 in the same second store as one
+        # instant, which is likewise never due.
+        stored_expires = parse_time(fmt_time(expires))
+        if stored_expires <= parse_time(fmt_time(at)) or stored_expires <= parse_time(fmt_time(ready)):
+            return fail("expiry must be after now and after the ready time")
     path = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
     entries = load_queue(path)
     expired_changed = close_expired(entries, at)
@@ -332,7 +389,8 @@ def cmd_add(flags, pos, at):
                 save_queue(path, entries)
             print(json.dumps({"already_queued": True, "entry": entry}, sort_keys=True))
             return 0
-    entry = new_entry(ref, priority, expires, at, kind, ready)
+    entry = new_entry(ref, priority, expires, at, kind, ready,
+                      taken={e.get("id") for e in entries})
     entries.append(entry)
     save_queue(path, entries)
     print(json.dumps({"already_queued": False, "entry": entry}, sort_keys=True))
@@ -340,8 +398,10 @@ def cmd_add(flags, pos, at):
 
 
 def cmd_next(flags, pos, at):
+    if pos and "now" in flags:
+        return fail("give the time either positionally or with --now, not both")
     when = at
-    if pos and "now" not in flags:
+    if pos:
         when = parse_time(pos[0])
         if when is None:
             return fail(f"bad time {pos[0]!r}")
@@ -373,6 +433,8 @@ def cmd_refused(flags, pos, at):
     if not pos:
         return fail("usage: refused <id> [--reason gap|cap|voice|other]")
     entry_id = pos[0]
+    if "reason" in flags and len(pos) > 1:
+        return fail("give the reason either positionally or with --reason, not both")
     reason = flags.get("reason") or (pos[1] if len(pos) > 1 else None)
     if reason not in REASONS:
         return fail(f"reason must be one of {', '.join(REASONS)}, got {reason!r}")
@@ -437,6 +499,8 @@ def cmd_sent(flags, pos, at):
 
 
 def cmd_stats(flags, pos, at):
+    if "since" in flags and pos:
+        return fail("give the time either positionally or with --since, not both")
     since_text = flags["since"] if "since" in flags else (pos[0] if pos else None)
     if since_text is not None and "days" in flags:
         return fail("give --since or --days, not both")
@@ -524,11 +588,44 @@ COMMANDS = {
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    flags, pos = split_flags(argv)
+    try:
+        flags, pos = split_flags(argv)
+    except ValueError as e:
+        return fail(str(e))
     if not pos or pos[0] not in COMMANDS:
         print("usage: post-queue <add|next|refused|sent|stats> ...", file=sys.stderr)
         return 1
     command = pos[0]
+    # A flag that belongs to another command is a mistyped command, not
+    # a word to discard: `sent <id> --reason gap` used to close the
+    # entry and `next --kind release` answered as if unfiltered.
+    allowed = {"add": {"kind", "ready", "expires"}, "next": set(),
+               "refused": {"reason"}, "sent": set(),
+               "stats": {"since", "days"}}[command] | {"queue", "now"}
+    for flag in flags:
+        if flag not in allowed:
+            return fail(f"--{flag} does not belong to {command}")
+    # A word past the command's own arguments is a mistyped command,
+    # not a word to discard: `sent <id> later` used to close the entry
+    # and `add <ref> 0 <expiry> urgent` queued it, both looking like
+    # they had done what was asked.
+    most = {"add": 3, "next": 1, "refused": 2, "sent": 1, "stats": 1}[command]
+    if len(pos) - 1 > most:
+        return fail(f"{command} takes at most {most} argument(s), got {pos[most + 1]!r} extra")
+    # A value named twice is refused before the queue lock is taken, so
+    # the usage error creates neither the queue directory nor its lock
+    # file (and an unwritable parent cannot mask it as exit 2).
+    args = pos[1:]
+    if command == "add" and "expires" in flags and len(args) > 2:
+        return fail("give expiry either positionally or with --expires, not both")
+    if command == "next" and args and "now" in flags:
+        return fail("give the time either positionally or with --now, not both")
+    if command == "refused" and "reason" in flags and len(args) > 1:
+        return fail("give the reason either positionally or with --reason, not both")
+    if command == "stats" and "since" in flags and args:
+        return fail("give the time either positionally or with --since, not both")
+    if command == "stats" and "days" in flags and ("since" in flags or args):
+        return fail("give --since or --days, not both")
     at = parse_time(flags["now"]) if "now" in flags else None
     if "now" in flags and at is None:
         return fail(f"bad --now time {flags['now']!r}")

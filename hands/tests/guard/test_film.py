@@ -112,6 +112,13 @@ class ScreenTest(support.Scratch):
                            "brings in '$TINY'")
         self.assertRefused(film.screen(with_beat(2, action=TEENY_ACTION + " A $TINY_TOO banner hangs behind it."), STORY),
                            "brings in '$TINY_TOO'")
+        # A dollar inside a word with one letter after it is part of the
+        # word, not a ticker: the film's MONEY now builds on the skit's
+        # TICKER (#1217), so it agrees with the skit here.
+        self.assertEqual(film.screen(with_beat(2, action=TEENY_ACTION + " A sign reads Ma$e on the wall."), STORY),
+                         [])
+        self.assertRefused(film.screen(with_beat(2, action=TEENY_ACTION + " A buy$TINY banner hangs behind it."), STORY),
+                           "brings in '$TINY'")
         self.assertEqual(film.screen(with_beat(2, action=TEENY_ACTION + " A $5 note lies on the floor."), STORY),
                          [])
         self.assertEqual(film.screen(with_beat(2, action=TEENY_ACTION + " A tiny shelf stands in the corner."), STORY),
@@ -121,6 +128,8 @@ class ScreenTest(support.Scratch):
     def test_the_narration_is_screened_like_the_posts_words(self):
         for line, bit in (("leaked footage of the vault", "leaked footage"),
                           ("buy $TINY before he does", "$TINY"),
+                          ("buy $T now", "$T"),
+                          ("buy $TINY2 now", "$TINY2"),
                           ("follow @teenydroid", "@teenydroid"),
                           ("his daughter holds the cup", "daughter")):
             with self.subTest(bit=bit):
@@ -128,6 +137,8 @@ class ScreenTest(support.Scratch):
 
     def test_a_sound_cue_is_screened_like_a_shot(self):
         self.assertRefused(film.screen(with_beat(0, sfx=["a crypto airdrop jingle"]), STORY), "sound effects")
+        self.assertRefused(film.screen(with_beat(0, sfx=["crowd chants $TINY2"]), STORY), "sound effects")
+        self.assertRefused(film.screen(with_beat(0, sfx=["crowd chants $T"]), STORY), "sound effects")
         self.assertEqual(film.screen(with_beat(0, sfx=["a wet fart", "a tuba that dies"]), STORY), [])
 
     def test_every_clip_prompt_fits_the_task_cap_on_its_own(self):

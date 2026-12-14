@@ -97,6 +97,10 @@ def read_raw():
         proc = subprocess.run([cli, "pulse"], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ReadFailed(f"pulse timed out after {timeout:g}s") from None
+    except UnicodeDecodeError:
+        # text=True decodes strictly inside the run: an answer that is not
+        # UTF-8 is a failed read, like one that is not JSON, not a crash.
+        raise ReadFailed("pulse did not answer UTF-8 text") from None
     except OSError as exc:
         raise ReadFailed(f"could not run {cli}: {exc}") from None
     try:
@@ -106,6 +110,7 @@ def read_raw():
     if not isinstance(answer, dict) or answer.get("status") != "ok":
         raise ReadFailed(f"pulse refused: {json.dumps(answer)[:200]}")
     audience = answer.get("audience")
+    readings = []
     for row in audience if isinstance(audience, list) else []:
         if isinstance(row, dict) and row.get("metric") == METRIC:
             value = row.get("value")
@@ -114,8 +119,16 @@ def read_raw():
             read_at = row.get("read_at")
             if not isinstance(read_at, str) or not read_at:
                 raise ReadFailed(f"{METRIC} has no read_at: {read_at!r}")
-            return value, read_at
-    raise ReadFailed(f"pulse has no {METRIC}")
+            readings.append((value, read_at))
+    if not readings:
+        raise ReadFailed(f"pulse has no {METRIC}")
+    # One metric, one reading: two rows naming it with different values
+    # (or different read_at) have no one meaning, and taking the first
+    # would let the order of a torn answer choose the series' next
+    # value. Identical rows are the same reading said twice.
+    if len(set(readings)) != 1:
+        raise ReadFailed(f"pulse names {METRIC} more than once, differently: {readings!r}")
+    return readings[0]
 
 
 def is_count(value):
@@ -140,9 +153,27 @@ def load(path):
             # A line nested deeper than this interpreter can parse is a corrupt line
             # the same way a line that is not JSON is -- skip it.
             continue
-        if (isinstance(row, dict) and is_count(row.get("raw")) and is_count(row.get("accepted"))
+        if not (isinstance(row, dict) and is_count(row.get("raw")) and is_count(row.get("accepted"))
                 and row.get("verdict") in ("accepted", "confirmed", "rejected")):
-            rows.append(row)
+            continue
+        # The accepted value is the one the verdict keeps: an accepted or
+        # confirmed line accepts its own reading, a rejected line keeps
+        # the series' last accepted value. A line whose accepted value is
+        # neither is corrupt the same way a boolean count is -- trusting
+        # it would let one torn line move the series to a number no
+        # reading ever gave.
+        if row["verdict"] == "rejected":
+            if not rows or row["accepted"] != rows[-1]["accepted"]:
+                continue
+        elif row["accepted"] != row["raw"]:
+            continue
+        if row["verdict"] == "confirmed":
+            if (not rows or rows[-1]["verdict"] != "rejected"
+                    or rows[-1].get("pending") is not True
+                    or not is_count(row.get("pending_raw"))
+                    or row["pending_raw"] != rows[-1]["raw"]):
+                continue
+        rows.append(row)
     return rows
 
 
@@ -274,15 +305,34 @@ def record():
 
 
 def summary(rows, days, at=None):
-    since = (at or now()) - dt.timedelta(days=days)
-    picked = []
+    end = at or now()
+    since = end - dt.timedelta(days=days)
+    parsed = []
     for row in rows:
         try:
             when = dt.datetime.strptime(str(row.get("at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
         except ValueError:
             continue
-        if when >= since:
+        parsed.append((row, when))
+    # A stamp after now is not by itself a reason to drop a line: record
+    # stamps with the local clock, so the newest line can be a real
+    # reading written while the clock ran ahead, and dropping it hides
+    # the newest snapshot until the wall clock catches up. The window is
+    # judged by order instead: a future-stamped line that a later line
+    # is stamped before is out of order -- the clock jumped ahead and
+    # came back -- and counting it would put it in every stats run until
+    # its date arrives. A future-stamped line with no earlier line after
+    # it is the newest reading and stays.
+    picked = []
+    earliest_following = None
+    for row, when in reversed(parsed):
+        out_of_order = (when > end and earliest_following is not None
+                        and earliest_following < when)
+        if when >= since and not out_of_order:
             picked.append(row)
+        if earliest_following is None or when < earliest_following:
+            earliest_following = when
+    picked.reverse()
     values = [row["accepted"] for row in picked]
     steps = [abs(b - a) for a, b in zip(values, values[1:])]
     return {"first": values[0] if values else None, "last": values[-1] if values else None,

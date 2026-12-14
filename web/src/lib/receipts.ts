@@ -129,6 +129,7 @@ const DAY_FILE = /^(\d{4})\/(\d{2})\/(\d{4})-(\d{2})-(\d{2})\.jsonl$/
 
 /** The day files from a listing of receipts/, as repository paths, newest first. */
 export function receiptFiles(tree: string[]): string[] {
+  const today = new Date().toISOString().slice(0, 10)
   return tree
     .filter((path) => {
       const match = DAY_FILE.exec(path)
@@ -136,9 +137,12 @@ export function receiptFiles(tree: string[]): string[] {
       // A path shaped like a day file is not one unless the day exists:
       // 2026/13/2026-13-01.jsonl would otherwise sort newest, take a slot
       // in the newest-days window, and read as the gap that stops the tally.
+      // Nor is a future one: a day file is named for the UTC day it was
+      // published, so tomorrow's cannot exist yet — it would sort newest
+      // the same way and push a real day out of the window.
       const date = `${match[3]}-${match[4]}-${match[5]}`
       const parsed = new Date(`${date}T00:00:00Z`)
-      return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
+      return date <= today && !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
     })
     .sort()
     .reverse()
@@ -217,7 +221,13 @@ export async function loadReceipts(options: { latest?: number; days?: number } =
   }
   if (!head) return { source: 'live', url, head, latest: [], tally: [] }
   const listing = await listTree(DIARY_REPO, 'receipts', REVALIDATE)
-  const paths = listing.status === 'ok' ? receiptFiles(listing.paths).slice(0, options.days ?? 14) : []
+  // A listing that cannot be read is unavailable, never an empty live chain:
+  // the head above already says receipts exist, so showing zero of them as
+  // live would present a chain I could not read as one I did. A missing
+  // listing is the same contradiction: a 404 on the directory is not an
+  // empty chain either.
+  if (listing.status !== 'ok') return unavailable
+  const paths = receiptFiles(listing.paths).slice(0, options.days ?? 14)
   const texts = await Promise.all(paths.map(async (path) => {
     const read = await readRaw(DIARY_REPO, path, REVALIDATE)
     return read.status === 'ok' ? read.text : null

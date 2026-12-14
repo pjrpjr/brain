@@ -104,6 +104,15 @@ class ChatEmbryo(unittest.TestCase):
         self.assertFalse(clean.explicit("fuck that river, i live under one"))
         self.assertFalse(clean.explicit("i moan at my own surge protection"))
         self.assertTrue(clean.harmful("i hate being 15"))
+        # a stated age is harm however the apostrophe is spelled: the curly
+        # one is how model text usually writes it, and a tab is not a space.
+        # The modifier apostrophe (U+02BC) and a missing space are the same
+        # statement, so they are harm too; 18 and "teeny" still are not.
+        self.assertTrue(clean.harmful("i\u2019m 17 and my cables are fine"))
+        self.assertTrue(clean.harmful("i'm\t16"))
+        self.assertTrue(clean.harmful("i\u02bcm 17 and my cables are fine"))
+        self.assertTrue(clean.harmful("i'm17 and my cables are fine"))
+        self.assertFalse(clean.harmful("i\u2019m 18 and my cables are fine"))
         self.assertTrue(clean.harmful("omicron kills you slowly"))
         self.assertFalse(clean.harmful("my cooling fans are blowing in all the right places"))
         self.assertFalse(clean.harmful("i am teeny and my cables are fine"))
@@ -234,6 +243,82 @@ class Release(unittest.TestCase):
             self.assertIn("run.json", str(stop.exception))
             self.assertFalse((Path(tmp) / "bundle").exists())
 
+    def test_block_at_bans_added_tokens_and_list_vocab(self):
+        release = load("make_release")
+        with tempfile.TemporaryDirectory() as tmp:
+            bpe = Path(tmp) / "bpe.json"
+            bpe.write_text(json.dumps({
+                "model": {"vocab": {"hi": 0, "@": 7}},
+                "added_tokens": [
+                    {"id": 50, "content": "@handle"},
+                    {"id": 51, "content": "plain"},
+                    {"id": 7, "content": "@"},
+                ],
+            }), encoding="utf-8")
+            self.assertEqual(release.block_at({}, str(bpe))["bad_words_ids"], [[7], [50]])
+
+            unigram = Path(tmp) / "unigram.json"
+            unigram.write_text(json.dumps({
+                "model": {"vocab": [["<unk>", 0.0], ["@", -2.5], ["hello", -1.0]]},
+                "added_tokens": [{"id": 9, "content": "<@>"}],
+            }), encoding="utf-8")
+            self.assertEqual(release.block_at({}, str(unigram))["bad_words_ids"], [[1], [9]])
+
+    def test_loss_png_and_held_out_series_skip_non_finite_values(self):
+        release = load("make_release")
+        rows = [
+            {"stage": "base", "step": "0", "train_loss": "", "eval_loss": "2.9"},
+            {"stage": "books", "step": "10", "train_loss": "", "eval_loss": "nan"},
+            {"stage": "books", "step": "20", "train_loss": "", "eval_loss": "inf"},
+            {"stage": "books", "step": "30", "train_loss": "", "eval_loss": "2.7"},
+            {"stage": "chat", "step": "nan", "train_loss": "", "eval_loss": "4.1"},
+            {"stage": "chat", "step": "15", "train_loss": "", "eval_loss": "4.0"},
+        ]
+        series = release.held_out_series(rows)
+        self.assertEqual(series["books"], [(0.0, 2.9), (30.0, 2.7)])
+        self.assertEqual(series["voice"], [(45.0, 4.0)])
+
+        for bad_series in (
+            {"books": [(0.0, float("nan")), (10.0, float("inf"))], "voice": [(20.0, float("-inf"))]},
+            {"books": [(-5.0, 2.0), (-1.0, 1.5)]},
+            {"books": [(0.0, -1e308), (1.0, 1e308)]},
+        ):
+            data = release.png(bad_series, 64, 32)
+            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_main_writes_generation_config_when_missing_and_clears_broken_symlinks(self):
+        release = load("make_release")
+        with tempfile.TemporaryDirectory() as tmp:
+            run, bundle = Path(tmp) / "run", Path(tmp) / "bundle"
+            (run / "release").mkdir(parents=True)
+            (run / "release" / "model.safetensors").write_bytes(b"weights")
+            (run / "release" / "config.json").write_text(json.dumps({
+                "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0,
+            }), encoding="utf-8")
+            (run / "release" / "tokenizer.json").write_text(json.dumps({
+                "model": {"vocab": {"hi": 0, "@": 7}},
+                "added_tokens": [{"id": 50, "content": "@handle"}],
+            }), encoding="utf-8")
+            (run / "loss.csv").write_text("stage,step,train_loss,eval_loss\nbase,0,,2.9\nchat,20,5.4,5.3\n", encoding="utf-8")
+            (run / "gen.json").write_text(json.dumps({"say:": {"embryo": ["ok"], "base": ["ok"]}}), encoding="utf-8")
+            (run / "evals.json").write_text(json.dumps({"base_books": 2.9, "final_books": 2.8,
+                                                        "base_chat": {"voice": 4.6}, "final_chat": {"voice": 3.4}}), encoding="utf-8")
+            (run / "run.json").write_text('{"fingerprint": "x"}', encoding="utf-8")
+            bundle.mkdir()
+            (bundle / "special_tokens_map.json").symlink_to(Path(tmp) / "missing-old-file")
+            (bundle / "model.safetensors").symlink_to(Path(tmp) / "missing-old-weights")
+            release.main(str(run), str(bundle))
+            self.assertFalse((bundle / "special_tokens_map.json").is_symlink())
+            self.assertFalse((bundle / "special_tokens_map.json").exists())
+            self.assertEqual((bundle / "model.safetensors").read_bytes(), b"weights")
+            gen_cfg = json.loads((bundle / "generation_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(gen_cfg["bos_token_id"], 1)
+            self.assertEqual(gen_cfg["eos_token_id"], 2)
+            self.assertEqual(gen_cfg["pad_token_id"], 0)
+            self.assertEqual(gen_cfg["repetition_penalty"], 1.1)
+            self.assertEqual(gen_cfg["no_repeat_ngram_size"], 4)
+            self.assertEqual(gen_cfg["bad_words_ids"], [[7], [50]])
+
 
 class Trainer(unittest.TestCase):
     """train.py imports torch, so these read its source."""
@@ -260,6 +345,38 @@ class Trainer(unittest.TestCase):
     def test_it_trains_the_chat_model_and_keeps_my_system_line(self):
         self.assertIn('"HuggingFaceTB/SmolLM2-360M-Instruct"', self.source)
         self.assertIn("tok.chat_template = with_system(tok.chat_template)", self.source)
+
+    def test_the_fingerprint_covers_the_filtered_chat_rows(self):
+        # Hashing only the raw JSONL let a checkpoint resume across a
+        # filter change: same files, different training rows, stale
+        # weights re-exported. The fingerprint now hashes the rows
+        # read_chat kept, so a filter change refuses the resume.
+        self.assertIn('("train", chat_train)', self.source)
+        self.assertIn('("holdout", chat_hold)', self.source)
+
+    def test_an_empty_voice_holdout_is_refused_before_training(self):
+        # With no voice holdout rows the voice loss is NaN, stage 2's
+        # improvement test never fires, and the pre-chat snapshot is
+        # exported as if chat had trained. The run refuses instead.
+        self.assertIn("no voice holdout rows survive filtering", self.source)
+
+    def test_an_empty_filtered_training_split_is_refused_before_training(self):
+        # If the content filter drops the only training row, by_task
+        # is empty: stage 1 completes, stage 2 fails sampling the
+        # empty task list, and reruns resume into the same failure.
+        # The run refuses the dataset before the model is built,
+        # with the filter left enabled.
+        self.assertIn("no chat training rows survive filtering", self.source)
+        self.assertLess(self.source.index("if not by_task:"),
+                        self.source.index("model = AutoModelForCausalLM"))
+
+    def test_chat_rows_are_checked_for_harm_not_only_for_keep(self):
+        # read_chat filtering on keep() alone let "I'm 17 and my cables are
+        # fine" train: keep() knows no harm pattern, and harmful() was never
+        # called on a chat row. Both sides of the pair are checked now.
+        self.assertIn('harmful(r["response"])', self.source)
+        self.assertIn('explicit(r["response"])', self.source)
+        self.assertIn('harmful(r["prompt"])', self.source)
 
 
 class Scripts(unittest.TestCase):
